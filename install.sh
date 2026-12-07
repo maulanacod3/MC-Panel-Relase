@@ -28,6 +28,11 @@ fi
 
 # Options / Flags
 INSTALL_MYSQL=${INSTALL_MYSQL:-true}
+INSTALL_PHP=${INSTALL_PHP:-true}
+MC_PANEL_PORT=${MC_PANEL_PORT:-9090}
+MC_PANEL_ADMIN_USER=${MC_PANEL_ADMIN_USER:-admin}
+MC_PANEL_ADMIN_PASS=${MC_PANEL_ADMIN_PASS:-admin123}
+RESET_ADMIN=${RESET_ADMIN:-false}
 
 for arg in "$@"; do
     case "$arg" in
@@ -36,6 +41,28 @@ for arg in "$@"; do
             ;;
         --with-mysql)
             INSTALL_MYSQL=true
+            ;;
+        --no-php|--without-php)
+            INSTALL_PHP=false
+            ;;
+        --with-php)
+            INSTALL_PHP=true
+            ;;
+        --dedicated-cbt)
+            INSTALL_MYSQL=false
+            INSTALL_PHP=false
+            ;;
+        --port=*)
+            MC_PANEL_PORT="${arg#*=}"
+            ;;
+        --admin-user=*)
+            MC_PANEL_ADMIN_USER="${arg#*=}"
+            ;;
+        --admin-pass=*)
+            MC_PANEL_ADMIN_PASS="${arg#*=}"
+            ;;
+        --reset-admin)
+            RESET_ADMIN=true
             ;;
     esac
 done
@@ -73,7 +100,13 @@ MYSQL_STATUS="${YELLOW}No (Skipped by option)${NC}"
 if [ "$INSTALL_MYSQL" = "true" ]; then
     MYSQL_STATUS="${GREEN}Yes (Default)${NC}"
 fi
-echo -e "${CYAN}[*] Install MySQL : ${MYSQL_STATUS}"
+PHP_STATUS="${YELLOW}No (Dedicated CBT mode)${NC}"
+if [ "$INSTALL_PHP" = "true" ]; then
+    PHP_STATUS="${GREEN}Yes (Default)${NC}"
+fi
+echo -e "${CYAN}[*] Install MySQL : ${MYSQL_STATUS}${NC}"
+echo -e "${CYAN}[*] Install PHP   : ${PHP_STATUS}${NC}"
+echo -e "${CYAN}[*] Panel Port    : ${GREEN}${MC_PANEL_PORT}${NC}"
 
 echo -e "${YELLOW}[1/5] Updating system packages & installing core stacks...${NC}"
 
@@ -98,10 +131,19 @@ if [ "$OS_FAMILY" = "debian" ]; then
         echo -e "${YELLOW}[!] Skipping MySQL/MariaDB installation (user option: --no-mysql / INSTALL_MYSQL=false).${NC}"
     fi
 
+    PHP_PKGS=""
+    PHP_CORE_PKGS=""
+    if [ "$INSTALL_PHP" = "true" ]; then
+        PHP_PKGS="php-fpm php-cli php-mysql php-pgsql php-mbstring php-xml php-curl php-zip php-bcmath php-gd php-sqlite3"
+        PHP_CORE_PKGS="php-fpm php-cli php-mysql php-pgsql php-mbstring"
+    else
+        echo -e "${YELLOW}[!] Skipping PHP-FPM installation (user option: --no-php / Dedicated CBT mode).${NC}"
+    fi
+
     echo -e "Installing Debian/Ubuntu packages..."
-    apt-get install -y curl wget git unzip nginx certbot python3-certbot-nginx ufw postgresql postgresql-contrib ${MYSQL_PKGS} php-fpm php-cli php-mysql php-pgsql php-mbstring php-xml php-curl php-zip php-bcmath php-gd php-sqlite3 || {
+    apt-get install -y curl wget git unzip openssl nginx certbot python3-certbot-nginx ufw postgresql postgresql-contrib ${MYSQL_PKGS} ${PHP_PKGS} || {
         echo -e "${YELLOW}Retrying with essential packages...${NC}"
-        apt-get install -y curl wget git unzip nginx certbot ufw postgresql ${MYSQL_PKGS} php-fpm php-cli php-mysql php-pgsql php-mbstring
+        apt-get install -y curl wget git unzip openssl nginx certbot ufw postgresql ${MYSQL_PKGS} ${PHP_CORE_PKGS}
     }
 
 elif [ "$OS_FAMILY" = "rhel" ]; then
@@ -122,10 +164,19 @@ elif [ "$OS_FAMILY" = "rhel" ]; then
         echo -e "${YELLOW}[!] Skipping MariaDB installation (user option: --no-mysql / INSTALL_MYSQL=false).${NC}"
     fi
 
+    RHEL_PHP_PKGS=""
+    RHEL_PHP_CORE_PKGS=""
+    if [ "$INSTALL_PHP" = "true" ]; then
+        RHEL_PHP_PKGS="php-fpm php-cli php-mysqlnd php-pgsql php-mbstring php-xml php-gd php-bcmath php-zip php-json php-pdo"
+        RHEL_PHP_CORE_PKGS="php-fpm php-cli php-mysqlnd php-pgsql"
+    else
+        echo -e "${YELLOW}[!] Skipping PHP-FPM installation (user option: --no-php / Dedicated CBT mode).${NC}"
+    fi
+
     echo -e "Installing RHEL/AlmaLinux packages via ${PKG_MGR}..."
-    $PKG_MGR install -y curl wget git unzip nginx certbot python3-certbot-nginx firewalld postgresql-server postgresql-contrib ${RHEL_MYSQL_PKGS} php-fpm php-cli php-mysqlnd php-pgsql php-mbstring php-xml php-gd php-bcmath php-zip php-json php-pdo || {
+    $PKG_MGR install -y curl wget git unzip openssl nginx certbot python3-certbot-nginx firewalld postgresql-server postgresql-contrib ${RHEL_MYSQL_PKGS} ${RHEL_PHP_PKGS} || {
         echo -e "${YELLOW}Retrying with core packages...${NC}"
-        $PKG_MGR install -y curl wget git unzip nginx certbot postgresql-server ${RHEL_MYSQL_PKGS} php-fpm php-cli php-mysqlnd php-pgsql
+        $PKG_MGR install -y curl wget git unzip openssl nginx certbot postgresql-server ${RHEL_MYSQL_PKGS} ${RHEL_PHP_CORE_PKGS}
     }
 
     # Initialize PostgreSQL data cluster if not already done on RHEL/CentOS
@@ -135,7 +186,10 @@ elif [ "$OS_FAMILY" = "rhel" ]; then
     fi
 
     # Enable and start underlying services on RHEL/CentOS
-    SERVICES_TO_ENABLE="nginx postgresql php-fpm"
+    SERVICES_TO_ENABLE="nginx postgresql"
+    if [ "$INSTALL_PHP" = "true" ]; then
+        SERVICES_TO_ENABLE="$SERVICES_TO_ENABLE php-fpm"
+    fi
     if [ "$INSTALL_MYSQL" = "true" ]; then
         SERVICES_TO_ENABLE="$SERVICES_TO_ENABLE mariadb"
     fi
@@ -150,9 +204,20 @@ echo -e "${YELLOW}[2/5] Creating /opt/mc-panel directory & stopping existing dae
 systemctl stop mc-panel 2>/dev/null || true
 mkdir -p /opt/mc-panel /etc/mc-panel /var/www /opt/mc-examgo
 
+# Ensure dedicated unprivileged system user exists for new MC-ExamGO workloads
+if ! id -u mc-examgo >/dev/null 2>&1; then
+    NOLOGIN_BIN="/usr/sbin/nologin"
+    [ -x "$NOLOGIN_BIN" ] || NOLOGIN_BIN="/sbin/nologin"
+    [ -x "$NOLOGIN_BIN" ] || NOLOGIN_BIN="/bin/false"
+    useradd --system --no-create-home --shell "$NOLOGIN_BIN" mc-examgo 2>/dev/null || \
+    adduser --system --group --no-create-home --shell "$NOLOGIN_BIN" mc-examgo 2>/dev/null || true
+fi
+
 # Ensure standard permissions for /tmp so MySQL and daemons can write temporary tables safely
 chmod 1777 /tmp 2>/dev/null || true
-mkdir -p /var/tmp/mysql && chmod 777 /var/tmp/mysql && chown -R mysql:mysql /var/tmp/mysql 2>/dev/null || true
+if id -u mysql >/dev/null 2>&1; then
+    mkdir -p /var/tmp/mysql && chmod 777 /var/tmp/mysql && chown -R mysql:mysql /var/tmp/mysql 2>/dev/null || true
+fi
 
 echo -e "${YELLOW}[3/5] Downloading MC-Panel Linux Binary...${NC}"
 ARCH=$(uname -m)
@@ -216,7 +281,44 @@ chmod +x /opt/mc-panel/mc-panel.new
 mv -f /opt/mc-panel/mc-panel.new /opt/mc-panel/mc-panel
 chmod +x /opt/mc-panel/mc-panel
 
-echo -e "${YELLOW}[4/5] Setting up systemd service unit mc-panel.service...${NC}"
+echo -e "${YELLOW}[4/5] Setting up environment, admin bootstrap, & systemd service...${NC}"
+PANEL_DB_PATH="/etc/mc-panel/mc-panel.db"
+PANEL_ENV_FILE="/etc/mc-panel/mc-panel.env"
+
+DB_EXISTED=false
+if [ -s "$PANEL_DB_PATH" ]; then
+    DB_EXISTED=true
+fi
+
+JWT_SECRET_VAL=""
+if [ -f "$PANEL_ENV_FILE" ]; then
+    JWT_SECRET_VAL=$(grep -E '^JWT_SECRET=' "$PANEL_ENV_FILE" 2>/dev/null | head -n1 | cut -d'=' -f2- | tr -d '"' | tr -d "'" || true)
+fi
+if [ -z "$JWT_SECRET_VAL" ]; then
+    JWT_SECRET_VAL=$(openssl rand -hex 32 2>/dev/null || tr -dc 'a-f0-9' </dev/urandom | head -c 64 || echo "MC-Panel-Secret-$(date +%s)")
+fi
+
+cat << EOF > "$PANEL_ENV_FILE"
+MC_PANEL_PORT=${MC_PANEL_PORT}
+MC_PANEL_DB=${PANEL_DB_PATH}
+JWT_SECRET=${JWT_SECRET_VAL}
+EOF
+chmod 600 "$PANEL_ENV_FILE"
+
+if [ "$DB_EXISTED" = false ]; then
+    if /opt/mc-panel/mc-panel --help 2>&1 | grep -q 'reset-admin'; then
+        MC_PANEL_DB="$PANEL_DB_PATH" /opt/mc-panel/mc-panel --reset-admin --db "$PANEL_DB_PATH" --admin-user "$MC_PANEL_ADMIN_USER" --admin-pass "$MC_PANEL_ADMIN_PASS"
+    else
+        echo -e "${YELLOW}[!] Binary belum mendukung --reset-admin; fallback seed default admin.${NC}"
+    fi
+elif [ "$RESET_ADMIN" = true ]; then
+    if /opt/mc-panel/mc-panel --help 2>&1 | grep -q 'reset-admin'; then
+        MC_PANEL_DB="$PANEL_DB_PATH" /opt/mc-panel/mc-panel --reset-admin --db "$PANEL_DB_PATH" --admin-user "$MC_PANEL_ADMIN_USER" --admin-pass "$MC_PANEL_ADMIN_PASS"
+    fi
+else
+    echo -e "${GREEN}[+] Existing MC-Panel database detected; preserving current admin & site records.${NC}"
+fi
+
 cat << 'EOF' > /etc/systemd/system/mc-panel.service
 [Unit]
 Description=MC-Panel Server & App Control Daemon
@@ -230,8 +332,7 @@ ExecStart=/opt/mc-panel/mc-panel
 Restart=always
 RestartSec=5
 LimitNOFILE=65535
-Environment=MC_PANEL_PORT=9090
-Environment=MC_PANEL_DB=/etc/mc-panel/mc-panel.db
+EnvironmentFile=/etc/mc-panel/mc-panel.env
 
 [Install]
 WantedBy=multi-user.target
@@ -241,17 +342,62 @@ systemctl daemon-reload
 systemctl enable --now mc-panel
 systemctl restart mc-panel
 
-echo -e "${YELLOW}[5/5] Configuring firewall ports (80, 443, 9090)...${NC}"
-if command -v ufw >/dev/null 2>&1 && systemctl is-active --quiet ufw; then
-    ufw allow 80/tcp || true
-    ufw allow 443/tcp || true
-    ufw allow 9090/tcp || true
+echo -e "${YELLOW}[5/5] Configuring & enabling firewall (SSH, 80, 443, ${MC_PANEL_PORT}, & ExamGO ports)...${NC}"
+# Collect ports of pre-installed ExamGO instances that are NOT already proxied behind an enabled Nginx vhost
+EXAMGO_DIRECT_PORTS=""
+for env_file in /opt/mc-examgo/.env /opt/mc-examgo-*/.env; do
+    [ -f "$env_file" ] || continue
+    exam_port=$(grep -E '^SERVER_PORT=' "$env_file" 2>/dev/null | head -n1 | cut -d'=' -f2 | tr -d ' "\r\n' || true)
+    if echo "$exam_port" | grep -qE '^[0-9]+$' && [ "$exam_port" -gt 0 ] 2>/dev/null; then
+        if ! grep -Eq "(127\.0\.0\.1|localhost):${exam_port}\b" /etc/nginx/sites-enabled/*.conf 2>/dev/null; then
+            EXAMGO_DIRECT_PORTS="${EXAMGO_DIRECT_PORTS} ${exam_port}"
+        fi
+    fi
+done
+
+if command -v ufw >/dev/null 2>&1; then
+    # Detect active SSH port(s) so SSH access is never locked out when enabling UFW
+    SSH_PORTS=$(grep -RhoE '^\s*Port\s+[0-9]+' /etc/ssh/sshd_config /etc/ssh/sshd_config.d/ 2>/dev/null | awk '{print $2}' | sort -u || true)
+    if [ -z "$SSH_PORTS" ]; then
+        SSH_PORTS="22"
+    fi
+
+    # Set default policies only if UFW is currently inactive to preserve existing custom setups
+    if ! ufw status 2>/dev/null | grep -qi "Status: active"; then
+        ufw default deny incoming >/dev/null 2>&1 || true
+        ufw default allow outgoing >/dev/null 2>&1 || true
+    fi
+
+    # Always allow SSH before enabling UFW
+    ufw allow 22/tcp comment 'SSH' >/dev/null 2>&1 || true
+    for ssh_port in $SSH_PORTS; do
+        if [ "$ssh_port" != "22" ]; then
+            ufw allow "${ssh_port}/tcp" comment 'SSH Custom' >/dev/null 2>&1 || true
+        fi
+    done
+
+    # Allow Web (HTTP/HTTPS), MC-Panel port, and any domainless ExamGO direct ports
+    ufw allow 80/tcp comment 'HTTP' >/dev/null 2>&1 || true
+    ufw allow 443/tcp comment 'HTTPS' >/dev/null 2>&1 || true
+    ufw allow "${MC_PANEL_PORT}/tcp" comment 'MC-Panel' >/dev/null 2>&1 || true
+    for exam_port in $EXAMGO_DIRECT_PORTS; do
+        ufw allow "${exam_port}/tcp" comment 'MC-ExamGO' >/dev/null 2>&1 || true
+    done
+
+    # Enable UFW non-interactively and ensure service persists on boot
+    ufw --force enable >/dev/null 2>&1 || true
+    systemctl enable ufw >/dev/null 2>&1 || true
+    echo -e "${GREEN}[+] UFW Firewall enabled (SSH, 80, 443, ${MC_PANEL_PORT}${EXAMGO_DIRECT_PORTS:+ + ExamGO:$EXAMGO_DIRECT_PORTS} allowed).${NC}"
 elif command -v firewall-cmd >/dev/null 2>&1; then
     systemctl enable --now firewalld 2>/dev/null || true
     if systemctl is-active --quiet firewalld; then
+        firewall-cmd --permanent --add-service=ssh 2>/dev/null || true
         firewall-cmd --permanent --add-port=80/tcp 2>/dev/null || true
         firewall-cmd --permanent --add-port=443/tcp 2>/dev/null || true
-        firewall-cmd --permanent --add-port=9090/tcp 2>/dev/null || true
+        firewall-cmd --permanent --add-port="${MC_PANEL_PORT}/tcp" 2>/dev/null || true
+        for exam_port in $EXAMGO_DIRECT_PORTS; do
+            firewall-cmd --permanent --add-port="${exam_port}/tcp" 2>/dev/null || true
+        done
         firewall-cmd --reload 2>/dev/null || true
     fi
 fi
@@ -261,7 +407,11 @@ SERVER_IP=$(curl -s4 ifconfig.me || curl -s4 icanhazip.com || hostname -I | awk 
 
 echo -e "${CYAN}======================================================${NC}"
 echo -e "${GREEN}${BOLD}  🎉 MC-Panel Installed Successfully on ${OS_NAME}! ${NC}"
-echo -e "${CYAN}  Access URL   : ${BOLD}http://${SERVER_IP}:9090${NC}"
-echo -e "${CYAN}  Default User : ${BOLD}admin${NC}"
-echo -e "${CYAN}  Default Pass : ${BOLD}admin123${NC}"
+echo -e "${CYAN}  Access URL   : ${BOLD}http://${SERVER_IP}:${MC_PANEL_PORT}${NC}"
+if [ "$DB_EXISTED" = true ] && [ "$RESET_ADMIN" != true ]; then
+    echo -e "${CYAN}  Admin Auth   : ${YELLOW}Existing credentials preserved${NC}"
+else
+    echo -e "${CYAN}  Admin User   : ${BOLD}${MC_PANEL_ADMIN_USER}${NC}"
+    echo -e "${CYAN}  Admin Pass   : ${BOLD}${MC_PANEL_ADMIN_PASS}${NC}"
+fi
 echo -e "${CYAN}======================================================${NC}"
